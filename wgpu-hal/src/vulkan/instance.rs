@@ -367,6 +367,14 @@ impl super::Instance {
 
         let drop_guard = crate::DropGuard::from_option(drop_callback);
 
+        // Backport of gfx-rs/wgpu#10880 to v30: trunk takes this from
+        // `VulkanBackendOptions::command_pool_trim_window`, which v30 does not have,
+        // so only the environment variable and the default are read here.
+        let command_pool_trim_window = std::env::var("WGPU_VULKAN_COMMAND_POOL_TRIM_WINDOW")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(super::DEFAULT_COMMAND_POOL_TRIM_WINDOW);
+
         Ok(Self {
             shared: Arc::new(super::InstanceShared {
                 raw: raw_instance,
@@ -374,6 +382,7 @@ impl super::Instance {
                 drop_guard,
                 flags,
                 memory_budget_thresholds,
+                command_pool_trim_window,
                 debug_utils,
                 get_physical_device_properties,
                 entry,
