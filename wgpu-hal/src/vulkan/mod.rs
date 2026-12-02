@@ -1099,6 +1099,8 @@ pub struct CommandEncoder {
     /// Fewest buffers left in `free` at any reset since the last trim.
     min_unused: usize,
     resets_since_trim: u32,
+    /// Buffers handed out since the last reset.
+    taken: usize,
 
     /// If this is true, the active renderpass enabled a debug span,
     /// and needs to be disabled on renderpass close.

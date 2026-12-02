@@ -12,6 +12,9 @@ use crate::lock::{rank, Mutex};
 /// [`wgpu_hal::CommandEncoder`]: hal::CommandEncoder
 /// [ce]: hal::CommandEncoder
 /// [cb]: hal::Api::CommandBuffer
+/// Free encoders kept for reuse; more than a frame's worth of submissions in flight.
+const FREE_ENCODERS_MAX: usize = 32;
+
 pub(crate) struct CommandAllocator {
     free_encoders: Mutex<Vec<Box<dyn hal::DynCommandEncoder>>>,
 }
@@ -44,9 +47,15 @@ impl CommandAllocator {
         }
     }
 
-    /// Add `encoder` back to the free pool.
+    /// Add `encoder` back to the free pool, or drop it when the pool is full.
+    ///
+    /// The pool is taken from the top, so encoders deep in it are not used (and so not
+    /// trimmed) again once a burst of submissions has passed; without a limit each keeps
+    /// its command pool and buffers for the life of the device.
     pub(crate) fn release_encoder(&self, encoder: Box<dyn hal::DynCommandEncoder>) {
         let mut free_encoders = self.free_encoders.lock();
-        free_encoders.push(encoder);
+        if free_encoders.len() < FREE_ENCODERS_MAX {
+            free_encoders.push(encoder);
+        }
     }
 }

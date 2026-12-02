@@ -123,9 +123,16 @@ impl crate::CommandEncoder for super::CommandEncoder {
 
     unsafe fn begin_encoding(&mut self, label: crate::Label) -> Result<(), crate::DeviceError> {
         if self.free.is_empty() {
+            // Past the buffers a reset keeps, the rest are freed at that reset whatever their number,
+            // so they are taken a batch at a time: one call per pass would be hundreds a frame.
+            let count = if self.taken < RETAINED_COMMAND_BUFFERS_MAX {
+                ALLOCATION_GRANULARITY
+            } else {
+                RETAINED_COMMAND_BUFFERS_MAX as u32
+            };
             let vk_info = vk::CommandBufferAllocateInfo::default()
                 .command_pool(self.raw)
-                .command_buffer_count(ALLOCATION_GRANULARITY);
+                .command_buffer_count(count);
             let cmd_buf_vec = unsafe {
                 self.device
                     .raw
@@ -135,6 +142,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             self.free.extend(cmd_buf_vec);
         }
         let raw = self.free.pop().unwrap();
+        self.taken += 1;
 
         // Set the name unconditionally, since there might be a
         // previous name assigned to this.
@@ -188,46 +196,39 @@ impl crate::CommandEncoder for super::CommandEncoder {
         for (_, framebuffer) in self.framebuffers.drain() {
             unsafe { self.device.raw.destroy_framebuffer(framebuffer, None) };
         }
-        // An encoder that just recorded more than this many passes gives the excess back at once,
-        // whatever the trim window says. The window only frees buffers that went unused, so encoders
-        // that record hundreds of passes on every use would keep them all, and on Mali each command
-        // buffer holds ~436 KB of host memory and several 8 MB GPU regions: a few dozen pooled
+        // An encoder that just recorded more than RETAINED_COMMAND_BUFFERS_MAX passes gives the excess
+        // back at once, whatever the trim window says. The window only frees buffers that went unused,
+        // so encoders that record hundreds of passes on every use would keep them all, and on Mali each
+        // command buffer holds ~436 KB of host memory and several 8 MB GPU regions: a few dozen pooled
         // encoders reach the process's mapping limit.
-        let over_cap = self.free.len() > RETAINED_COMMAND_BUFFERS_MAX;
-        let flags = if over_cap {
+        let flags = if self.free.len() > RETAINED_COMMAND_BUFFERS_MAX {
             vk::CommandPoolResetFlags::RELEASE_RESOURCES
         } else {
             vk::CommandPoolResetFlags::default()
         };
         let _ = unsafe { self.device.raw.reset_command_pool(self.raw, flags) };
-        if over_cap {
-            let excess = self.free.split_off(RETAINED_COMMAND_BUFFERS_MAX);
-            unsafe {
-                self.device.raw.free_command_buffers(self.raw, &excess);
-                self.device.trim_command_pool(self.raw);
-            }
-            self.min_unused = usize::MAX;
-            self.resets_since_trim = 0;
-            return;
-        }
-        // Keep only what this encoding used, or the encoder holds its busiest
-        // submission's buffers for the life of the device. Mesa only returns
-        // their memory on a trim, not on free. Every buffer was just reset, so
-        // it doesn't matter which `unused` buffers are freed.
+        self.taken = 0;
+        // Beyond the cap, keep only what recent encodings used, or the encoder holds its busiest
+        // submission's buffers for the life of the device. Mesa only returns their memory on a
+        // trim, not on free. Every buffer was just reset, so it doesn't matter which are freed.
         self.min_unused = self.min_unused.min(unused);
         self.resets_since_trim += 1;
-        let window = self.device.instance.command_pool_trim_window;
-        if self.resets_since_trim < window.get() {
+        let mut excess = self.free.len().saturating_sub(RETAINED_COMMAND_BUFFERS_MAX);
+        if self.resets_since_trim >= self.device.instance.command_pool_trim_window.get() {
+            self.resets_since_trim = 0;
+            excess = excess.max(mem::replace(&mut self.min_unused, usize::MAX));
+        }
+        if excess == 0 {
             return;
         }
-        self.resets_since_trim = 0;
-        let unused = mem::replace(&mut self.min_unused, usize::MAX);
-        if unused > 0 {
-            let excess = self.free.split_off(self.free.len() - unused);
-            unsafe {
-                self.device.raw.free_command_buffers(self.raw, &excess);
-                self.device.trim_command_pool(self.raw);
-            }
+        let freed = self.free.split_off(self.free.len() - excess);
+        unsafe {
+            self.device.raw.free_command_buffers(self.raw, &freed);
+            self.device.trim_command_pool(self.raw);
+        }
+        // No more than what is left can go unused from here on
+        if self.min_unused != usize::MAX {
+            self.min_unused = self.min_unused.min(self.free.len());
         }
     }
 
