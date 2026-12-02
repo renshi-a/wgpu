@@ -5,6 +5,8 @@ use core::{mem, ops::Range};
 use hashbrown::hash_map::Entry;
 
 const ALLOCATION_GRANULARITY: u32 = 1;
+/// Command buffers an encoder may keep for reuse after a reset.
+const RETAINED_COMMAND_BUFFERS_MAX: usize = 16;
 const DST_IMAGE_LAYOUT: vk::ImageLayout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
 
 impl super::Texture {
@@ -186,11 +188,28 @@ impl crate::CommandEncoder for super::CommandEncoder {
         for (_, framebuffer) in self.framebuffers.drain() {
             unsafe { self.device.raw.destroy_framebuffer(framebuffer, None) };
         }
-        let _ = unsafe {
-            self.device
-                .raw
-                .reset_command_pool(self.raw, vk::CommandPoolResetFlags::default())
+        // An encoder that just recorded more than this many passes gives the excess back at once,
+        // whatever the trim window says. The window only frees buffers that went unused, so encoders
+        // that record hundreds of passes on every use would keep them all, and on Mali each command
+        // buffer holds ~436 KB of host memory and several 8 MB GPU regions: a few dozen pooled
+        // encoders reach the process's mapping limit.
+        let over_cap = self.free.len() > RETAINED_COMMAND_BUFFERS_MAX;
+        let flags = if over_cap {
+            vk::CommandPoolResetFlags::RELEASE_RESOURCES
+        } else {
+            vk::CommandPoolResetFlags::default()
         };
+        let _ = unsafe { self.device.raw.reset_command_pool(self.raw, flags) };
+        if over_cap {
+            let excess = self.free.split_off(RETAINED_COMMAND_BUFFERS_MAX);
+            unsafe {
+                self.device.raw.free_command_buffers(self.raw, &excess);
+                self.device.trim_command_pool(self.raw);
+            }
+            self.min_unused = usize::MAX;
+            self.resets_since_trim = 0;
+            return;
+        }
         // Keep only what this encoding used, or the encoder holds its busiest
         // submission's buffers for the life of the device. Mesa only returns
         // their memory on a trim, not on free. Every buffer was just reset, so
