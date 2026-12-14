@@ -209,8 +209,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
         let _ = unsafe { self.device.raw.reset_command_pool(self.raw, flags) };
         self.taken = 0;
         // Beyond the cap, keep only what recent encodings used, or the encoder holds its busiest
-        // submission's buffers for the life of the device. Mesa only returns their memory on a
-        // trim, not on free. Every buffer was just reset, so it doesn't matter which are freed.
+        // submission's buffers for the life of the device. Every buffer was just reset, so it
+        // doesn't matter which are freed. The pool is not trimmed afterwards: on MediaTek's drivers
+        // (PowerVR GE8320) the next vkResetCommandPool of a trimmed pool dereferences null.
         self.min_unused = self.min_unused.min(unused);
         self.resets_since_trim += 1;
         let mut excess = self.free.len().saturating_sub(RETAINED_COMMAND_BUFFERS_MAX);
@@ -222,10 +223,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             return;
         }
         let freed = self.free.split_off(self.free.len() - excess);
-        unsafe {
-            self.device.raw.free_command_buffers(self.raw, &freed);
-            self.device.trim_command_pool(self.raw);
-        }
+        unsafe { self.device.raw.free_command_buffers(self.raw, &freed) };
         // No more than what is left can go unused from here on
         if self.min_unused != usize::MAX {
             self.min_unused = self.min_unused.min(self.free.len());
